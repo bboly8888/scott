@@ -260,6 +260,7 @@ select.cat-select{max-width:130px;}
       <button class="nav-btn active" data-tab="dashboard"><i class="ti ti-home" aria-hidden="true"></i><span>대시보드</span></button>
       <button class="nav-btn" data-tab="upload"><i class="ti ti-upload" aria-hidden="true"></i><span>내역 업로드</span></button>
       <button class="nav-btn" data-tab="recurring"><i class="ti ti-repeat" aria-hidden="true"></i><span>자동이체</span></button>
+      <button class="nav-btn" data-tab="cards"><i class="ti ti-credit-card" aria-hidden="true"></i><span>카드 결제주기</span></button>
       <button class="nav-btn" data-tab="transactions"><i class="ti ti-list" aria-hidden="true"></i><span>거래 내역</span></button>
       <button class="nav-btn" data-tab="accounts"><i class="ti ti-pig-money" aria-hidden="true"></i><span>저축·잔고</span></button>
       <button class="nav-btn" data-tab="categories"><i class="ti ti-tags" aria-hidden="true"></i><span>카테고리 설정</span></button>
@@ -282,7 +283,10 @@ select.cat-select{max-width:130px;}
         <p>이번 달 지출과 자산 현황을 한눈에 확인해요.</p>
       </div>
       <div class="toolbar">
-        <div class="field"><label>기준 월</label><input type="month" id="dashMonth"></div>
+        <div class="field"><label>조회 방식</label><select id="dashMode"><option value="month">월별</option><option value="range">기간 직접 선택</option></select></div>
+        <div class="field" id="dashMonthField"><label>기준 월</label><input type="month" id="dashMonth"></div>
+        <div class="field" id="dashRangeStartField" style="display:none;"><label>시작일</label><input type="date" id="dashRangeStart"></div>
+        <div class="field" id="dashRangeEndField" style="display:none;"><label>종료일</label><input type="date" id="dashRangeEnd"></div>
       </div>
       <div id="dashContent"></div>
     </section>
@@ -336,6 +340,14 @@ select.cat-select{max-width:130px;}
       </div>
       <div id="recurringSummary"></div>
       <div id="recurringArea"></div>
+    </section>
+
+    <section class="tab" id="tab-cards">
+      <div class="page-head">
+        <h2>카드 결제주기</h2>
+        <p>카드마다 마감일(사용 기간이 끝나는 날)과 결제일(실제로 돈이 빠지는 날)이 달라요. 등록해두면 달력 월이 아니라 그 카드의 실제 결제 주기 기준으로 지출을 모아서 볼 수 있어요.</p>
+      </div>
+      <div id="cardsArea"></div>
     </section>
 
     <section class="tab" id="tab-transactions">
@@ -405,7 +417,7 @@ const API_URL = 'https://script.google.com/macros/s/AKfycbzuZ34L5m5zlJTYU-_9TFoK
 const API_KEY = '083100';      // Code.gs의 SECRET과 반드시 동일해야 함
 const POLL_MS = 15000; // 자동 새로고침 주기 (15초)
 const LOCK_PASSWORD = '083100'; // 앱 잠금 화면 비밀번호 (원하는 값으로 바꾸세요)
-const APP_VERSION = 'v12'; // 배포가 실제로 반영됐는지 잠금 화면에서 확인하기 위한 버전 표시 (기능 배포할 때마다 수동으로 올려주세요)
+const APP_VERSION = 'v13'; // 배포가 실제로 반영됐는지 잠금 화면에서 확인하기 위한 버전 표시 (기능 배포할 때마다 수동으로 올려주세요)
 /* ============================================================ */
 
 const DEFAULT_CATEGORIES = [
@@ -427,7 +439,7 @@ const DEFAULT_CATEGORIES = [
 
 const state = {
   configured:false,
-  transactions:[], accounts:[], categories:[], activityLog:[], savingsLog:[], recurringItems:[],
+  transactions:[], accounts:[], categories:[], activityLog:[], savingsLog:[], recurringItems:[], cards:[],
   preview:[],
   uploadContext:null,
   syncing:false,
@@ -537,7 +549,18 @@ function startApp(){
 
   document.getElementById('dashMonth').value = todayYM();
   document.getElementById('txMonth').value = todayYM();
+  document.getElementById('dashRangeStart').value = todayYM()+'-01';
+  document.getElementById('dashRangeEnd').value = new Date().toISOString().slice(0,10);
   document.getElementById('dashMonth').addEventListener('change', renderDashboard);
+  document.getElementById('dashRangeStart').addEventListener('change', renderDashboard);
+  document.getElementById('dashRangeEnd').addEventListener('change', renderDashboard);
+  document.getElementById('dashMode').addEventListener('change', ()=>{
+    const isRange = document.getElementById('dashMode').value === 'range';
+    document.getElementById('dashMonthField').style.display = isRange ? 'none' : '';
+    document.getElementById('dashRangeStartField').style.display = isRange ? '' : 'none';
+    document.getElementById('dashRangeEndField').style.display = isRange ? '' : 'none';
+    renderDashboard();
+  });
   document.getElementById('txMonth').addEventListener('change', renderTransactions);
   document.getElementById('txCatFilter').addEventListener('change', renderTransactions);
   document.getElementById('txTypeFilter').addEventListener('change', renderTransactions);
@@ -599,6 +622,7 @@ async function refreshAll(manual){
     state.activityLog = (data.activityLog || []).slice().sort((a,b)=> (b.time||'').localeCompare(a.time||''));
     state.savingsLog = (data.savingsLog || []).slice().sort((a,b)=> (b.date||'').localeCompare(a.date||''));
     state.recurringItems = data.recurringItems || [];
+    state.cards = data.cards || [];
     if(!data.categories || !data.categories.length){
       apiPost('saveCategories', {categories: DEFAULT_CATEGORIES, who:'시스템'}).catch(()=>{});
     }
@@ -606,13 +630,15 @@ async function refreshAll(manual){
     renderDashboard(); renderTransactions(); renderAccounts(); renderCategories(); renderTxCatFilter(); renderActivityLog(); renderSavingsLog();
     // 빠른 입력 표/자동이체 등록 폼은 입력 중인 내용이 있을 수 있어서, 데이터가 처음 제대로 로드된 뒤
     // (카테고리 목록이 채워진 뒤) 딱 한 번만 다시 그리고, 그 이후(15초마다 도는 자동 새로고침 포함)엔
-    // 자동이체 "목록"만 갱신해서 입력 중인 내용을 건드리지 않는다.
+    // 자동이체/카드 "목록"만 갱신해서 입력 중인 내용을 건드리지 않는다.
     if(!state.formsInitialized){
       renderQuickEntry();
       renderRecurringSection();
+      renderCardsSection();
       state.formsInitialized = true;
     }else{
       renderRecurringList();
+      renderCardsList();
     }
     const now = new Date();
     statusEl.textContent = `마지막 동기화 ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
@@ -681,8 +707,24 @@ function renderTrendSvg(trend){
 
 function renderDashboard(){
   const el = document.getElementById('dashContent');
-  const ym = document.getElementById('dashMonth').value || todayYM();
-  const monthTx = state.transactions.filter(t=> (t.date||'').startsWith(ym));
+  const dashMode = document.getElementById('dashMode').value;
+  let monthTx, periodLabel, trendBase;
+  if(dashMode === 'range'){
+    const rangeStart = document.getElementById('dashRangeStart').value;
+    const rangeEnd = document.getElementById('dashRangeEnd').value;
+    if(!rangeStart || !rangeEnd || rangeStart > rangeEnd){
+      el.innerHTML = '<div class="empty">시작일과 종료일을 확인해주세요.</div>';
+      return;
+    }
+    monthTx = state.transactions.filter(t=> (t.date||'')>=rangeStart && (t.date||'')<=rangeEnd);
+    periodLabel = `${rangeStart} ~ ${rangeEnd}`;
+    trendBase = rangeEnd;
+  }else{
+    const ym = document.getElementById('dashMonth').value || todayYM();
+    monthTx = state.transactions.filter(t=> (t.date||'').startsWith(ym));
+    periodLabel = ym;
+    trendBase = ym+'-01';
+  }
   const expense = monthTx.filter(t=>t.type!=='income').reduce((s,t)=>s+Number(t.amount||0),0);
   const income = monthTx.filter(t=>t.type==='income').reduce((s,t)=>s+Number(t.amount||0),0);
 
@@ -713,7 +755,7 @@ function renderDashboard(){
 
   // 최근 6개월 지출 추이
   const months = [];
-  const base = new Date(ym+'-01T00:00:00');
+  const base = new Date(trendBase+'T00:00:00');
   for(let i=5;i>=0;i--){
     const d = new Date(base.getFullYear(), base.getMonth()-i, 1);
     months.push(d.getFullYear()+'-'+pad(d.getMonth()+1));
@@ -728,7 +770,7 @@ function renderDashboard(){
     <div class="grid-2">
       <div class="card">
         <div style="background:var(--income-soft); border-radius:12px; padding:14px 16px; margin-bottom:16px;">
-          <div class="hero-label">${esc(ym)} 총 지출</div>
+          <div class="hero-label">${esc(periodLabel)} 총 지출</div>
           <div class="hero-number num" style="margin-bottom:12px;">${fmtWon(expense)}</div>
           <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px;">
             <div style="background:var(--surface); border-radius:9px; padding:8px 10px;">
@@ -1953,6 +1995,165 @@ function renderActivityLog(){
     </table>
     </div>
   `;
+}
+
+/* ---------- 카드 결제주기 ---------- */
+function addDays(dateStr, n){
+  const d = new Date(dateStr+'T00:00:00');
+  d.setDate(d.getDate()+n);
+  return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
+}
+
+function cutoffDateForMonth(ym, day){
+  const [y,m] = ym.split('-').map(Number);
+  const lastDay = new Date(y, m, 0).getDate();
+  return `${ym}-${pad(Math.min(Math.max(1,day), lastDay))}`;
+}
+
+// 사용기간 마감일(cutoffDate)을 기준으로, 결제일이 그 달 안이면(마감일보다 큰 숫자) 같은 달,
+// 아니면(마감일보다 작거나 같은 숫자) 다음 달에 결제가 되는 걸로 계산한다.
+// 예: 마감 11일/결제 25일 -> 같은 달 25일. 마감 23일/결제 5일 -> 다음 달 5일.
+function cardPaymentDateForCycleEnd(cutoffDate, paymentDay){
+  const cutoffDay = Number(cutoffDate.slice(8,10));
+  const sameMonth = paymentDay > cutoffDay;
+  const targetYm = sameMonth ? cutoffDate.slice(0,7) : addMonthsClamped(cutoffDate, 1).slice(0,7);
+  return cutoffDateForMonth(targetYm, paymentDay);
+}
+
+// 카드의 "현재 진행중인(아직 마감 안 된) 사용기간"을 구한다.
+function currentCardCycle(card, today){
+  today = today || new Date().toISOString().slice(0,10);
+  const cutoff = Math.max(1, Math.min(31, Number(card.cutoffDay)||25));
+  const payDay = Math.max(1, Math.min(31, Number(card.paymentDay)||25));
+  const ym = today.slice(0,7);
+  const thisCutoff = cutoffDateForMonth(ym, cutoff);
+  let start, end;
+  if(today > thisCutoff){
+    const nextYm = addMonthsClamped(ym+'-01', 1).slice(0,7);
+    end = cutoffDateForMonth(nextYm, cutoff);
+    start = addDays(thisCutoff, 1);
+  }else{
+    const prevYm = addMonthsClamped(ym+'-01', -1).slice(0,7);
+    start = addDays(cutoffDateForMonth(prevYm, cutoff), 1);
+    end = thisCutoff;
+  }
+  return { start, end, paymentDate: cardPaymentDateForCycleEnd(end, payDay) };
+}
+
+// 카드의 결제주기 목록을 최신순(진행중 -> 과거)으로 count개 구한다.
+function cardCyclesList(card, count){
+  const today = new Date().toISOString().slice(0,10);
+  const cutoff = Math.max(1, Math.min(31, Number(card.cutoffDay)||25));
+  const payDay = Math.max(1, Math.min(31, Number(card.paymentDay)||25));
+  const cur = currentCardCycle(card, today);
+  const list = [{ ...cur, closed:false }];
+  let endYm = cur.end.slice(0,7);
+  for(let i=1;i<count;i++){
+    endYm = addMonthsClamped(endYm+'-01', -1).slice(0,7);
+    const end = cutoffDateForMonth(endYm, cutoff);
+    const startYm = addMonthsClamped(endYm+'-01', -1).slice(0,7);
+    const start = addDays(cutoffDateForMonth(startYm, cutoff), 1);
+    list.push({ start, end, paymentDate: cardPaymentDateForCycleEnd(end, payDay), closed:true });
+  }
+  return list;
+}
+
+function cardCycleTotal(card, cycle){
+  return state.transactions
+    .filter(t=> t.cardType===card.name && t.type!=='income' && (t.date||'')>=cycle.start && (t.date||'')<=cycle.end)
+    .reduce((s,t)=>s+Number(t.amount||0),0);
+}
+
+function cardOwnerOptionsHtml(selected){
+  const owners = ['조성우','김소진','공동'];
+  return owners.map(o=>`<option value="${esc(o)}" ${o===selected?'selected':''}>${esc(o)}</option>`).join('');
+}
+
+function renderCardsSection(){
+  const el = document.getElementById('cardsArea');
+  if(!el) return;
+  el.innerHTML = `
+    <div class="card" style="margin-bottom:18px;">
+      <h3 style="margin-bottom:6px;">카드 등록</h3>
+      <p class="small" style="margin-top:0;">카드의 마감일과 결제일을 등록해두면, 그 카드의 실제 결제 주기 기준으로 지출을 모아서 보여줘요.</p>
+      <div class="field-row">
+        <div class="field"><label>카드</label><select id="cardName">${cardOptionsHtml('')}</select></div>
+        <div class="field"><label>소유자</label><select id="cardOwner">${cardOwnerOptionsHtml('')}</select></div>
+        <div class="field"><label>마감일</label><input type="number" id="cardCutoff" min="1" max="31" value="25" style="width:70px;"></div>
+        <div class="field"><label>결제일</label><input type="number" id="cardPayment" min="1" max="31" value="5" style="width:70px;"></div>
+        <button class="btn" id="cardAddBtn" type="button">등록</button>
+      </div>
+      <div id="cardsListArea" style="margin-top:14px;"></div>
+    </div>
+  `;
+  document.getElementById('cardAddBtn').addEventListener('click', addCard);
+  renderCardsList();
+}
+
+async function addCard(){
+  if(!state.configured){ alert('아직 구글 시트 연결 설정이 안 되어 있어요.'); return; }
+  const name = document.getElementById('cardName').value;
+  if(!name){ alert('카드를 선택해주세요.'); return; }
+  if((state.cards||[]).some(c=>c.name===name)){ alert('이미 등록된 카드예요.'); return; }
+  const owner = document.getElementById('cardOwner').value;
+  const cutoffDay = Math.max(1, Math.min(31, parseInt(document.getElementById('cardCutoff').value,10)||25));
+  const paymentDay = Math.max(1, Math.min(31, parseInt(document.getElementById('cardPayment').value,10)||5));
+  if(cutoffDay === paymentDay){ alert('마감일과 결제일은 다르게 설정해주세요.'); return; }
+  const payload = { name, owner, cutoffDay, paymentDay, who:getUserName() };
+  try{
+    const result = await apiPost('addCard', payload);
+    state.cards = state.cards || [];
+    state.cards.push({ ...payload, id: result.id });
+    renderCardsList();
+  }catch(e){ console.error(e); alert('등록에 실패했어요.'); }
+}
+
+function renderCardsList(){
+  const el = document.getElementById('cardsListArea');
+  if(!el) return;
+  const cards = state.cards || [];
+  if(!cards.length){ el.innerHTML = '<div class="empty small">등록된 카드가 없어요.</div>'; return; }
+  el.innerHTML = cards.map(card=>{
+    const cutoff = Math.max(1, Math.min(31, Number(card.cutoffDay)||25));
+    const payDay = Math.max(1, Math.min(31, Number(card.paymentDay)||25));
+    const cycles = cardCyclesList(card, 4);
+    return `
+      <div class="card" style="margin-bottom:14px;" data-card-id="${esc(card.id)}">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:10px;">
+          <div>
+            <strong>${esc(card.name)}</strong> <span class="small">${esc(card.owner||'')}</span>
+            <div class="small" style="color:var(--ink-soft);">마감일 매달 ${cutoff}일 · 결제일 매달 ${payDay}일</div>
+          </div>
+          <button class="btn ghost btn-sm card-del" type="button">삭제</button>
+        </div>
+        <div style="overflow-x:auto;">
+        <table class="ledger-table" style="margin-top:10px;">
+          <thead><tr><th>사용기간</th><th>결제일</th><th style="text-align:right;">금액</th><th>상태</th></tr></thead>
+          <tbody>
+          ${cycles.map(c=>`
+            <tr>
+              <td>${esc(c.start)} ~ ${esc(c.end)}</td>
+              <td>${esc(c.paymentDate)} ${!c.closed?`<span class="tag">${dDayLabel(c.paymentDate)}</span>`:''}</td>
+              <td class="num" style="text-align:right;">${fmtWon(cardCycleTotal(card,c))}</td>
+              <td class="small">${c.closed?'마감됨':'집계중'}</td>
+            </tr>`).join('')}
+          </tbody>
+        </table>
+        </div>
+      </div>
+    `;
+  }).join('');
+  el.querySelectorAll('.card-del').forEach(btn=>{
+    btn.addEventListener('click', async ()=>{
+      const id = btn.closest('[data-card-id]').dataset.cardId;
+      if(!confirm('이 카드 등록을 삭제할까요? (거래 내역은 그대로 남아있어요)')) return;
+      try{
+        await apiPost('deleteCard', {id, who:getUserName()});
+        state.cards = (state.cards||[]).filter(c=>String(c.id)!==id);
+        renderCardsList();
+      }catch(e){ console.error(e); alert('삭제에 실패했어요.'); }
+    });
+  });
 }
 
 function addCategory(){
