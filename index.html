@@ -309,6 +309,10 @@ select.cat-select{max-width:130px;}
       <div class="card" style="margin-bottom:18px;">
         <h3 style="margin-bottom:6px;">빠른 입력</h3>
         <p class="small" style="margin-top:0;">파일 없이 날짜·내용·금액만 바로 입력해서 저장할 수 있어요.</p>
+        <div class="field-row" style="margin-bottom:10px;">
+          <div class="field"><label>작성자</label><select id="quickWho"></select></div>
+          <div class="field"><label>입금 시 반영할 통장</label><select id="quickAccount"></select></div>
+        </div>
         <div style="overflow-x:auto;">
         <table class="ledger-table" id="quickEntryTable">
           <thead><tr><th>날짜</th><th>내용</th><th>구분</th><th>금액</th><th>카테고리</th><th>카드</th><th></th></tr></thead>
@@ -417,7 +421,7 @@ const API_URL = 'https://script.google.com/macros/s/AKfycbzuZ34L5m5zlJTYU-_9TFoK
 const API_KEY = '083100';      // Code.gs의 SECRET과 반드시 동일해야 함
 const POLL_MS = 15000; // 자동 새로고침 주기 (15초)
 const LOCK_PASSWORD = '083100'; // 앱 잠금 화면 비밀번호 (원하는 값으로 바꾸세요)
-const APP_VERSION = 'v14'; // 배포가 실제로 반영됐는지 잠금 화면에서 확인하기 위한 버전 표시 (기능 배포할 때마다 수동으로 올려주세요)
+const APP_VERSION = 'v15'; // 배포가 실제로 반영됐는지 잠금 화면에서 확인하기 위한 버전 표시 (기능 배포할 때마다 수동으로 올려주세요)
 /* ============================================================ */
 
 const DEFAULT_CATEGORIES = [
@@ -639,6 +643,7 @@ async function refreshAll(manual){
     }else{
       renderRecurringList();
       renderCardsList();
+      refreshQuickAccountOptions();
     }
     const now = new Date();
     statusEl.textContent = `마지막 동기화 ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
@@ -1339,6 +1344,30 @@ function wirePreviewTbody(tbody, onChange){
   });
 }
 
+// 업로드/빠른입력 공통: 이 묶음을 누구 걸로 기록할지, 입금 건은 어느 통장 잔액에 반영할지 선택.
+function batchWhoOptionsHtml(selected){
+  return ['조성우','김소진'].map(o=>`<option value="${esc(o)}" ${o===selected?'selected':''}>${esc(o)}</option>`).join('');
+}
+function batchAccountOptionsHtml(){
+  return '<option value="">(반영 안 함)</option>' + (state.accounts||[]).map(a=>`<option value="${esc(a.id)}">${esc(a.name)}${a.owner?` (${esc(a.owner)})`:''}</option>`).join('');
+}
+
+// 선택한 통장이 있고, 이번에 저장한 묶음 중 "입금(수입)" 건이 있으면 그 통장 잔액에 합산한다.
+// (출금/지출 건은 반영하지 않음 - 카드 지출은 어차피 결제일에 따로 빠지는 돈이라 통장 잔액과 별개로 다룸)
+async function applyIncomeToAccount(rows, accountId, who){
+  if(!accountId) return;
+  const incomeTotal = rows.filter(r=>r.type==='income').reduce((s,r)=>s+Number(r.amount||0),0);
+  if(!incomeTotal) return;
+  const account = (state.accounts||[]).find(a=>String(a.id)===String(accountId));
+  if(!account) return;
+  const newBalance = Number(account.balance||0) + incomeTotal;
+  try{
+    await apiPost('updateAccount', { id:accountId, balance:newBalance, note:'내역 업로드 입금 반영', who });
+    account.balance = newBalance;
+    renderAccounts(); renderDashboard();
+  }catch(e){ console.error(e); alert('거래는 저장됐지만, 통장 잔액 반영에는 실패했어요. 저축·잔고 탭에서 직접 확인해주세요.'); }
+}
+
 function showPreview(rows){
   state.preview = rows;
   const el = document.getElementById('previewArea');
@@ -1346,6 +1375,10 @@ function showPreview(rows){
     <div class="card">
       <h3 style="margin-bottom:6px;">가져올 내역 미리보기 (${rows.length}건)</h3>
       <p class="small" style="margin-top:0;">저장 전에 내용을 확인하고 필요한 부분을 고쳐주세요. 개월수를 모르는 할부 항목은 내용 칸 아래에 개월수를 입력하고 "나누기"를 누르면 매달로 나눠져요.</p>
+      <div class="field-row" style="margin-bottom:10px;">
+        <div class="field"><label>작성자</label><select id="importWho">${batchWhoOptionsHtml(getUserName())}</select></div>
+        <div class="field"><label>입금 시 반영할 통장</label><select id="importAccount">${batchAccountOptionsHtml()}</select></div>
+      </div>
       <div style="overflow-x:auto;">
       <table class="ledger-table" id="previewTable">
         <thead><tr><th>날짜</th><th>내용</th><th>구분</th><th>금액</th><th>카테고리</th><th>카드</th><th></th></tr></thead>
@@ -1379,6 +1412,8 @@ async function importPreviewRows(){
   btn.disabled = true;
   const progressEl = document.getElementById('importProgress');
   progressEl.textContent = `저장 중… (${trs.length}건, 최대 몇 초 걸릴 수 있어요)`;
+  const batchWho = document.getElementById('importWho').value || getUserName();
+  const accountId = document.getElementById('importAccount').value;
   const rows = [];
   trs.forEach(tr=>{
     const date = tr.querySelector('.pv-date').value;
@@ -1387,12 +1422,12 @@ async function importPreviewRows(){
     rows.push({
       date, description: tr.querySelector('.pv-desc').value.trim(),
       type: tr.querySelector('.pv-type').value, amount: Math.abs(amount),
-      category: tr.querySelector('.pv-cat').value, cardType: tr.querySelector('.pv-card').value, addedBy:getUserName()
+      category: tr.querySelector('.pv-cat').value, cardType: tr.querySelector('.pv-card').value, addedBy:batchWho
     });
   });
   let ok=0, fail=0;
   try{
-    const result = await apiPost('addTransactionsBatch', { rows, who:getUserName() });
+    const result = await apiPost('addTransactionsBatch', { rows, who:batchWho });
     ok = rows.length;
     // 낙관적 업데이트: 서버 재조회 없이 바로 화면에 반영
     const now = new Date().toISOString();
@@ -1400,6 +1435,7 @@ async function importPreviewRows(){
     rows.forEach((r,i)=>{ state.transactions.unshift({ ...r, id: ids[i]||('tmp'+i), createdAt: now }); });
     state.transactions.sort((a,b)=> (b.date||'').localeCompare(a.date||'') || (b.createdAt||'').localeCompare(a.createdAt||''));
     renderDashboard(); renderTransactions();
+    await applyIncomeToAccount(rows, accountId, batchWho);
   }catch(e){ console.error(e); fail = rows.length; }
   progressEl.textContent = '';
   btn.disabled = false;
@@ -1421,15 +1457,29 @@ function renderQuickEntry(){
   const tbody = table.querySelector('tbody');
   tbody.innerHTML = Array.from({length:3}).map(()=>previewRowHtml(blankQuickRow())).join('');
   wirePreviewTbody(tbody, null);
+  const whoSel = document.getElementById('quickWho');
+  whoSel.innerHTML = batchWhoOptionsHtml(whoSel.value || getUserName());
+  refreshQuickAccountOptions();
   document.getElementById('quickAddRowBtn').addEventListener('click', ()=>{
     tbody.insertAdjacentHTML('beforeend', previewRowHtml(blankQuickRow()));
   });
   document.getElementById('quickSaveBtn').addEventListener('click', saveQuickEntryRows);
 }
 
+// 빠른입력 "입금 시 반영할 통장" 옵션만 최신 상태로 갱신 (자동이체 폼의 refreshRecurFormOptions와 같은 방식)
+function refreshQuickAccountOptions(){
+  const sel = document.getElementById('quickAccount');
+  if(!sel) return;
+  const current = sel.value;
+  sel.innerHTML = batchAccountOptionsHtml();
+  if(current && Array.from(sel.options).some(o=>o.value===current)) sel.value = current;
+}
+
 async function saveQuickEntryRows(){
   if(!state.configured){ alert('아직 구글 시트 연결 설정이 안 되어 있어요.'); return; }
   const trs = Array.from(document.querySelectorAll('#quickEntryTable tbody tr'));
+  const batchWho = document.getElementById('quickWho').value || getUserName();
+  const accountId = document.getElementById('quickAccount').value;
   const rows = [];
   trs.forEach(tr=>{
     const date = tr.querySelector('.pv-date').value;
@@ -1438,7 +1488,7 @@ async function saveQuickEntryRows(){
     rows.push({
       date, description: tr.querySelector('.pv-desc').value.trim(),
       type: tr.querySelector('.pv-type').value, amount: Math.abs(amount),
-      category: tr.querySelector('.pv-cat').value, cardType: tr.querySelector('.pv-card').value, addedBy: getUserName()
+      category: tr.querySelector('.pv-cat').value, cardType: tr.querySelector('.pv-card').value, addedBy: batchWho
     });
   });
   if(!rows.length){ alert('저장할 내용이 없어요. 날짜와 금액을 입력해주세요.'); return; }
@@ -1447,12 +1497,13 @@ async function saveQuickEntryRows(){
   btn.disabled = true;
   progressEl.textContent = '저장 중…';
   try{
-    const result = await apiPost('addTransactionsBatch', { rows, who:getUserName() });
+    const result = await apiPost('addTransactionsBatch', { rows, who:batchWho });
     const now = new Date().toISOString();
     const ids = (result && result.ids) || [];
     rows.forEach((r,i)=>{ state.transactions.unshift({ ...r, id: ids[i]||('tmp'+Date.now()+i), createdAt: now }); });
     state.transactions.sort((a,b)=> (b.date||'').localeCompare(a.date||'') || (b.createdAt||'').localeCompare(a.createdAt||''));
     renderDashboard(); renderTransactions();
+    await applyIncomeToAccount(rows, accountId, batchWho);
     alert(`${rows.length}건 저장했어요.`);
     renderQuickEntry();
   }catch(e){ console.error(e); alert('저장에 실패했어요.'); }
