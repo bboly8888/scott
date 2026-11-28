@@ -417,7 +417,7 @@ const API_URL = 'https://script.google.com/macros/s/AKfycbzuZ34L5m5zlJTYU-_9TFoK
 const API_KEY = '083100';      // Code.gs의 SECRET과 반드시 동일해야 함
 const POLL_MS = 15000; // 자동 새로고침 주기 (15초)
 const LOCK_PASSWORD = '083100'; // 앱 잠금 화면 비밀번호 (원하는 값으로 바꾸세요)
-const APP_VERSION = 'v13'; // 배포가 실제로 반영됐는지 잠금 화면에서 확인하기 위한 버전 표시 (기능 배포할 때마다 수동으로 올려주세요)
+const APP_VERSION = 'v14'; // 배포가 실제로 반영됐는지 잠금 화면에서 확인하기 위한 버전 표시 (기능 배포할 때마다 수동으로 올려주세요)
 /* ============================================================ */
 
 const DEFAULT_CATEGORIES = [
@@ -919,11 +919,111 @@ const HEADER_HINTS = {
   installment: ['이용구분','매출']
 };
 
+// 신한카드 "결제일 전후 상세 명세서" 엑셀은 실제 거래가 1번째 시트가 아니라
+// "3.카드사용내역" 같은 뒤쪽 시트에 있고, 할부는 "할부기간"(총 개월수)/"회차"(몇 번째 납부인지) 열로,
+// 이번 달에 실제로 빠지는 돈은 "이용금액"이 아니라 "이번달 납부금액"(원금+수수료) 열로 따로 나와있다.
+// 이미 카드사에서 이번 회차 금액까지 계산해서 알려주는 형태라, 우리가 따로 나눠 계산할 필요가 없다.
+function parseShinhanUsageSheet(rows, cardType){
+  let headerIdx = -1;
+  for(let i=0;i<rows.length;i++){
+    const joined = rows[i].join(' ');
+    if(joined.includes('이용일') && joined.includes('할부기간') && joined.includes('회차')){ headerIdx = i; break; }
+  }
+  if(headerIdx===-1) return null;
+  const header = rows[headerIdx];
+  const idx = (hint)=> header.findIndex(h=>(h||'').includes(hint));
+  const dateIdx = idx('이용일'), descIdx = idx('이용가맹점'), amountIdx = idx('이용금액'),
+    instMonthsIdx = idx('할부기간'), roundIdx = idx('회차'), principalColIdx = idx('이번달 납부금액');
+  if(dateIdx<0 || amountIdx<0 || principalColIdx<0) return null;
+  const out = [];
+  for(let i=headerIdx+1;i<rows.length;i++){
+    const r = rows[i];
+    const dateRaw = r[dateIdx];
+    // 날짜 칸이 'M/D/YY' 형태가 아니면 "원금/수수료(이자)" 보조 헤더 줄이거나 소계/합계/안내 문구 줄이므로 건너뜀
+    if(!/^\d{1,2}\/\d{1,2}\/\d{2,4}$/.test(dateRaw)) continue;
+    const [mm, dd, yy] = dateRaw.split('/');
+    const date = `${yy.length===2?'20'+yy:yy}-${pad(Number(mm))}-${pad(Number(dd))}`;
+    const desc = r[descIdx] || '내용 확인 필요';
+    const totalAmount = normalizeAmount(r[amountIdx]);
+    const principal = normalizeAmount(r[principalColIdx]);
+    const fee = normalizeAmount(r[principalColIdx+1]);
+    const thisRoundAmount = principal + fee;
+    const months = instMonthsIdx>=0 ? Number(r[instMonthsIdx])||0 : 0;
+    const round = roundIdx>=0 ? Number(r[roundIdx])||0 : 0;
+    if(!date || !thisRoundAmount) continue;
+    if(months>1 && round>0){
+      out.push({
+        date: addMonthsClamped(date, round-1), description: `${desc} (${round}/${months}회차·총 ${fmtWon(totalAmount)})`,
+        amount: thisRoundAmount, type: totalAmount<0?'income':'expense', category: matchCategory(desc), source: '신한카드 사용내역', cardType,
+      });
+    }else{
+      out.push({ date, description: desc, amount: Math.abs(totalAmount<0?totalAmount:thisRoundAmount), type: totalAmount<0?'income':'expense', category: matchCategory(desc), source: '신한카드 사용내역', cardType });
+    }
+  }
+  return out;
+}
+
+// 삼성카드 엑셀은 일시불/할부가 아예 "일시불" 시트, "할부" 시트로 따로 나뉘어 있고,
+// 할부는 "개월"(총 개월수)/"회차"(몇 번째 납부인지) 열, 실제 이번달 청구금액은 "원금"+"이자/수수료" 열에 있다.
+function parseSamsungSplitSheet(rows, cardType){
+  let headerIdx = -1;
+  for(let i=0;i<rows.length;i++){
+    const joined = rows[i].join(' ');
+    if(joined.includes('가맹점') && joined.includes('개월') && joined.includes('회차') && joined.includes('원금')){ headerIdx = i; break; }
+  }
+  if(headerIdx===-1) return null;
+  const header = rows[headerIdx];
+  const idx = (hint)=> header.findIndex(h=>(h||'').includes(hint));
+  const dateIdx = idx('이용일'), descIdx = idx('가맹점'), amountIdx = idx('이용금액'),
+    instMonthsIdx = idx('개월'), roundIdx = idx('회차'), principalIdx = idx('원금'), feeIdx = idx('이자/수수료');
+  if(dateIdx<0 || amountIdx<0 || principalIdx<0) return null;
+  const out = [];
+  for(let i=headerIdx+1;i<rows.length;i++){
+    const r = rows[i];
+    const dateRaw = r[dateIdx];
+    if(!/^\d{8}$/.test(dateRaw)) continue; // 소계/합계 줄은 건너뜀
+    const date = `${dateRaw.slice(0,4)}-${dateRaw.slice(4,6)}-${dateRaw.slice(6,8)}`;
+    const desc = r[descIdx] || '내용 확인 필요';
+    const totalAmount = normalizeAmount(r[amountIdx]);
+    const thisRoundAmount = normalizeAmount(r[principalIdx]) + (feeIdx>=0 ? normalizeAmount(r[feeIdx]) : 0);
+    const months = instMonthsIdx>=0 ? Number(r[instMonthsIdx])||0 : 0;
+    const round = roundIdx>=0 ? Number(r[roundIdx])||0 : 0;
+    if(!date || !thisRoundAmount) continue;
+    if(months>1 && round>0){
+      out.push({
+        date: addMonthsClamped(date, round-1), description: `${desc} (${round}/${months}회차·총 ${fmtWon(totalAmount)})`,
+        amount: thisRoundAmount, type: totalAmount<0?'income':'expense', category: matchCategory(desc), source: '삼성카드 사용내역', cardType,
+      });
+    }else{
+      out.push({ date, description: desc, amount: Math.abs(totalAmount<0?totalAmount:thisRoundAmount), type: totalAmount<0?'income':'expense', category: matchCategory(desc), source: '삼성카드 사용내역', cardType });
+    }
+  }
+  return out;
+}
+
+// 신한/삼성의 위 두 가지 알려진 명세서 형식을, 몇 번째 시트에 있든 전부 찾아서 합친다.
+// (찾으면 바로 미리보기로 가고, 못 찾으면 기존 수동 매칭 방식으로 넘어간다 - 기존 기능은 그대로 유지)
+function collectKnownCardSheets(wb, fileName){
+  const cardType = guessCardCompany(fileName);
+  let rows = [];
+  wb.SheetNames.forEach(name=>{
+    const raw = XLSX.utils.sheet_to_json(wb.Sheets[name], {header:1, raw:false, defval:''}).map(r=>r.map(c=>String(c==null?'':c).trim()));
+    const shinhan = parseShinhanUsageSheet(raw, cardType);
+    if(shinhan && shinhan.length){ rows = rows.concat(shinhan); return; }
+    const samsung = parseSamsungSplitSheet(raw, cardType);
+    if(samsung && samsung.length){ rows = rows.concat(samsung); }
+  });
+  return rows;
+}
+
 function parseSpreadsheet(file){
   const reader = new FileReader();
   reader.onload = e=>{
     try{
       const wb = XLSX.read(e.target.result, {type:'array'});
+      const known = collectKnownCardSheets(wb, file.name);
+      if(known.length){ showPreview(known); return; }
+      // 알려진 형식이 아니면 기존 방식(수동 열 매칭)으로 진행 - 기존 동작 그대로 유지
       const sheet = wb.Sheets[wb.SheetNames[0]];
       const rows = XLSX.utils.sheet_to_json(sheet, {header:1, raw:false, defval:''}).map(r=>r.map(c=>String(c==null?'':c).trim()));
       const nonEmpty = rows.filter(r=>r.some(c=>c!==''));
